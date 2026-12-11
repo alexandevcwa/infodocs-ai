@@ -1,0 +1,575 @@
+Project knowledge_chat_rag_3nf {
+  database_type: 'PostgreSQL'
+  Note: 'Plataforma de base de conocimiento tipo Notion con editor Markdown, autenticacion local y con Google (OIDC/OAuth 2.0), etiquetas, propiedades dinamicas, versionado inmutable y motor RAG con pgvector.'
+}
+
+// ==========================================
+// ENUMS (CATALOGOS CONTROLADOS)
+// ==========================================
+
+Enum page_status {
+  draft [note: 'Borrador en edicion; normalmente excluido de las consultas RAG productivas']
+  published [note: 'Documento activo y disponible para lectura e indexacion vectorial']
+  archived [note: 'Documento historico retirado de la vista activa sin eliminarlo fisicamente']
+}
+
+Enum property_data_type {
+  text [note: 'Cadena de texto libre almacenada en value_text']
+  number [note: 'Valor numerico decimal o entero almacenado en value_number']
+  boolean [note: 'Bandera verdadero/falso almacenada en value_boolean']
+  date [note: 'Fecha y hora con zona horaria almacenada en value_date']
+  url [note: 'Enlace web validado por aplicacion y almacenado en value_text']
+  select [note: 'Opcion unica o multiple controlada mediante property_select_options y page_property_options']
+}
+
+Enum ai_model_type {
+  embedding [note: 'Modelo encargado de transformar fragmentos de texto en vectores numericos']
+  llm [note: 'Modelo de lenguaje encargado de redactar respuestas del chat usando el contexto recuperado']
+}
+
+Enum indexing_status {
+  pending [note: 'Trabajo en cola esperando ser tomado por el worker de vectorizacion']
+  processing [note: 'El worker esta dividiendo el Markdown y generando los embeddings']
+  completed [note: 'Todos los chunks fueron vectorizados y guardados correctamente']
+  failed [note: 'El proceso fallo; consultar error_message para diagnostico y reintento']
+}
+
+Enum message_role {
+  user [note: 'Pregunta o instruccion enviada por el usuario en el chat']
+  assistant [note: 'Respuesta generada por el LLM apoyada en los fragmentos recuperados']
+  system [note: 'Instruccion interna de comportamiento o contexto de sistema de la sesion']
+}
+
+// ==========================================
+// 1. IDENTIDAD, AUTENTICACION (LOCAL + GOOGLE OIDC) Y RBAC
+// ==========================================
+
+Table users {
+  Note: 'Almacena el perfil central de cada cuenta de usuario, desacoplado de sus metodos de autenticacion (contrasena local o Google).'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico universal del usuario']
+  email varchar(255) [unique, not null, note: 'Correo electronico principal de la cuenta dentro de la plataforma']
+  email_verified_at timestamptz [note: 'Fecha y hora en que se confirmo la propiedad del correo (llenado automaticamente si Google confirma email_verified)']
+  full_name varchar(150) [not null, note: 'Nombre completo visible del usuario (inicializado desde el claim name de Google al registrarse)']
+  avatar_url varchar(500) [note: 'URL de la foto de perfil del usuario (ej. claim picture entregado por Google)']
+  is_active boolean [not null, default: true, note: 'Indica si la cuenta puede iniciar sesion o se encuentra deshabilitada']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de registro de la cuenta']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la ultima actualizacion del perfil']
+}
+
+Table user_local_credentials {
+  Note: 'Almacena credenciales tradicionales de correo y contrasena en relacion 1:1 opcional, evitando campos NULL en cuentas creadas exclusivamente con Google.'
+
+  user_id uuid [pk, note: 'Usuario propietario de la credencial local']
+  password_hash varchar(255) [not null, note: 'Hash seguro de la contrasena (ej. Argon2id o bcrypt); nunca texto plano']
+  password_updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora del ultimo cambio de contrasena para auditoria y rotacion']
+}
+
+Table auth_providers {
+  Note: 'Catalogo normalizado de proveedores externos de autenticacion OAuth 2.0 / OIDC (iniciando con Google).'
+
+  id smallint [pk, increment, note: 'Identificador numerico corto del proveedor de identidad']
+  code varchar(50) [unique, not null, note: 'Clave tecnica del proveedor usada por el backend (ej. google, github, microsoft)']
+  display_name varchar(100) [not null, note: 'Nombre legible mostrado en botones de inicio de sesion y configuracion de cuenta']
+  issuer_url varchar(255) [unique, not null, note: 'URL oficial del emisor OIDC para validar el claim iss del ID Token (ej. https://accounts.google.com)']
+  is_active boolean [not null, default: true, note: 'Habilita o deshabilita el inicio de sesion con este proveedor sin borrar historicos']
+}
+
+Table user_oauth_identities {
+  Note: 'Vincula una cuenta interna con su identidad federada en Google u otro proveedor OIDC mediante el identificador inmutable sub.'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico del vinculo de identidad externa']
+  user_id uuid [not null, note: 'Usuario interno al que pertenece esta identidad externa']
+  provider_id smallint [not null, note: 'Proveedor externo del catalogo auth_providers (ej. registro correspondiente a google)']
+  provider_subject varchar(255) [not null, note: 'Identificador inmutable del usuario en el proveedor (claim sub del ID Token de Google); llave confiable aunque cambie el correo']
+  provider_email varchar(255) [not null, note: 'Correo electronico reportado por el proveedor al autenticar (claim email de Google)']
+  provider_email_verified boolean [not null, default: false, note: 'Bandera claim email_verified de Google; imprescindible antes de enlazar cuentas automaticamente por correo']
+  linked_at timestamptz [not null, default: `now()`, note: 'Fecha y hora en que se vinculo la cuenta externa con el usuario']
+  last_login_at timestamptz [note: 'Fecha y hora del ultimo inicio de sesion exitoso utilizando este proveedor']
+
+  indexes {
+    (provider_id, provider_subject) [unique]
+    (user_id, provider_id) [unique]
+    (user_id)
+  }
+}
+
+Table user_oauth_tokens {
+  Note: 'Almacena de forma opcional y cifrada los tokens OAuth 2.0 en relacion 1:1 con user_oauth_identities; solo se llena si la app necesita consumir APIs de Google en nombre del usuario.'
+
+  identity_id uuid [pk, note: 'Identidad externa a la que pertenecen los tokens']
+  access_token_encrypted text [not null, note: 'Access token de Google cifrado en reposo por el backend (ej. AES-256-GCM)']
+  refresh_token_encrypted text [note: 'Refresh token cifrado en reposo para renovar acceso offline; NULL si no se solicito access_type offline']
+  token_type varchar(30) [not null, default: 'Bearer', note: 'Esquema de autorizacion devuelto por el proveedor (normalmente Bearer)']
+  expires_at timestamptz [not null, note: 'Fecha y hora exacta de expiracion del access token']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la ultima emision o renovacion de tokens']
+}
+
+Table oauth_identity_scopes {
+  Note: 'Normaliza en 1FN los permisos (scopes) aprobados por el usuario ante Google (ej. openid, email, profile), evitando cadenas separadas por espacios.'
+
+  identity_id uuid [not null, note: 'Identidad externa sobre la que el usuario otorgo el permiso']
+  scope varchar(150) [not null, note: 'Identificador individual del scope OAuth/OIDC concedido (ej. openid, email, profile)']
+  granted_at timestamptz [not null, default: `now()`, note: 'Fecha y hora en que se registro la autorizacion del permiso']
+
+  indexes {
+    (identity_id, scope) [pk]
+  }
+}
+
+Table roles {
+  Note: 'Catalogo estatico de roles de autorizacion aplicables a los miembros dentro de un workspace.'
+
+  id smallint [pk, increment, note: 'Identificador numerico corto del rol']
+  code varchar(50) [unique, not null, note: 'Clave tecnica del rol usada en validaciones de permisos (owner, admin, editor, viewer)']
+  description varchar(255) [not null, note: 'Descripcion funcional del alcance y privilegios otorgados por el rol']
+}
+
+Table workspaces {
+  Note: 'Contenedor multi-tenant de nivel superior que aisla colecciones, paginas, etiquetas y chats por equipo u organizacion.'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico del espacio de trabajo']
+  name varchar(150) [not null, note: 'Nombre visible del espacio de trabajo o departamento']
+  slug varchar(150) [unique, not null, note: 'Identificador amigable para URLs unicas (ej. ingenieria-ti)']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de creacion del workspace']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la ultima modificacion de sus datos']
+}
+
+Table workspace_members {
+  Note: 'Tabla asociativa que vincula usuarios con workspaces y asigna su rol especifico; base del aislamiento multi-tenant.'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico de la membresia dentro del workspace']
+  workspace_id uuid [not null, note: 'Referencia al espacio de trabajo al que pertenece el usuario']
+  user_id uuid [not null, note: 'Referencia al usuario miembro']
+  role_id smallint [not null, note: 'Referencia al rol asignado al usuario dentro de este workspace']
+  joined_at timestamptz [not null, default: `now()`, note: 'Fecha y hora en que el usuario se incorporo al workspace']
+
+  indexes {
+    (workspace_id, user_id) [unique]
+    (user_id)
+  }
+}
+
+// ==========================================
+// 2. MOTOR DE COLECCIONES Y PROPIEDADES (TIPO NOTION EN 3FN)
+// ==========================================
+
+Table collections {
+  Note: 'Equivalente a una Database en Notion. Agrupa paginas con un esquema comun de propiedades dinamicas; cada workspace posee una coleccion raiz por defecto.'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico de la coleccion']
+  workspace_id uuid [not null, note: 'Espacio de trabajo propietario de la coleccion']
+  name varchar(150) [not null, note: 'Nombre visible de la coleccion (ej. Manuales Tecnicos, Base de APIs, Procesos)']
+  slug varchar(150) [not null, note: 'Segmento unico de URL dentro del workspace']
+  description text [note: 'Resumen del proposito y tipo de conocimiento que agrupa la coleccion']
+  icon varchar(50) [note: 'Emoji o identificador de icono renderizado en el menu lateral del frontend']
+  created_by uuid [not null, note: 'Usuario que creo originalmente la coleccion']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de creacion de la coleccion']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la ultima modificacion de la coleccion']
+
+  indexes {
+    (workspace_id, slug) [unique]
+    (workspace_id, name) [unique]
+  }
+}
+
+Table collection_properties {
+  Note: 'Define las columnas dinamicas (metadatos estructurados) configuradas para una coleccion, normalizando el esquema en 1FN y 3FN.'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico de la definicion de propiedad']
+  collection_id uuid [not null, note: 'Coleccion a la que pertenece esta columna dinamica']
+  name varchar(100) [not null, note: 'Etiqueta de la columna mostrada en el frontend (ej. Prioridad, Responsable, Version)']
+  data_type property_data_type [not null, note: 'Tipo de dato esperado que determina donde se almacena su valor']
+  display_order int [not null, default: 0, note: 'Posicion visual de la columna en vistas tipo tabla o ficha de Notion']
+  is_required boolean [not null, default: false, note: 'Indica si toda pagina de la coleccion debe llenar obligatoriamente esta propiedad']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora en que se agrego la propiedad a la coleccion']
+
+  indexes {
+    (collection_id, name) [unique]
+    (collection_id, display_order)
+  }
+}
+
+Table property_select_options {
+  Note: 'Almacena el catalogo de opciones permitidas para propiedades cuyo data_type es select.'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico de la opcion seleccionable']
+  property_id uuid [not null, note: 'Propiedad de coleccion de tipo select a la que pertenece esta opcion']
+  label varchar(100) [not null, note: 'Texto visible de la opcion (ej. Alta, Media, Baja, Produccion)']
+  color_hex char(7) [not null, default: '#6366f1', note: 'Color en formato hexadecimal (#RRGGBB) para dibujar la insignia en el frontend']
+  display_order int [not null, default: 0, note: 'Orden de aparicion dentro del selector desplegable']
+
+  indexes {
+    (property_id, label) [unique]
+  }
+}
+
+// ==========================================
+// 3. PAGINAS, JERARQUIA ACICLICA Y VERSIONADO INMUTABLE
+// ==========================================
+
+Table pages {
+  Note: 'Entidad identidad de cada pagina de conocimiento. Conserva metadatos estables del documento mientras su contenido Markdown reside en versiones inmutables.'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico permanente de la pagina']
+  collection_id uuid [not null, note: 'Coleccion contenedora; deriva el workspace sin crear dependencia transitiva']
+  slug varchar(255) [not null, note: 'Identificador unico para rutas amigables dentro de la coleccion']
+  icon varchar(50) [note: 'Emoji o icono visual de la pagina en el arbol de navegacion']
+  status page_status [not null, default: 'draft', note: 'Ciclo de vida editorial de la pagina (draft, published, archived)']
+  created_by uuid [not null, note: 'Usuario autor original de la pagina']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de creacion inicial de la pagina']
+  deleted_at timestamptz [note: 'Marca de borrado logico (soft delete); NULL indica pagina activa']
+
+  indexes {
+    (collection_id, slug) [unique]
+    (status)
+  }
+}
+
+Table page_hierarchy {
+  Note: 'Implementa el patron Closure Table para modelar subpaginas anidadas tipo Notion sin autorreferencias ni riesgo de ciclos.'
+
+  ancestor_page_id uuid [not null, note: 'Pagina superior en la ruta del arbol (incluye autoreferencia cuando depth es 0)']
+  descendant_page_id uuid [not null, note: 'Pagina subordinada dentro de la rama']
+  depth int [not null, note: 'Distancia en niveles entre ancestro y descendiente (0 = misma pagina, 1 = hijo directo, N = subnivel)']
+
+  indexes {
+    (ancestor_page_id, descendant_page_id) [pk]
+    (descendant_page_id, depth)
+  }
+}
+
+Table page_versions {
+  Note: 'Historial inmutable de revisiones de cada pagina. Guarda el titulo y el Markdown enviado desde el frontend para auditoria y trazabilidad exacta de citas RAG.'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico de la version inmutable']
+  page_id uuid [not null, note: 'Pagina padre a la que pertenece esta revision']
+  version_number int [not null, note: 'Numero secuencial incremental de revision por pagina (1, 2, 3...)']
+  title varchar(255) [not null, note: 'Titulo de la pagina vigente en esta revision']
+  content_markdown text [not null, default: `''`, note: 'Cuerpo completo del documento en formato Markdown capturado desde el frontend']
+  content_hash char(64) [not null, note: 'Huella SHA-256 del Markdown (columna GENERATED STORED en PostgreSQL) para omitir re-vectorizaciones innecesarias']
+  created_by uuid [not null, note: 'Usuario que guardo esta revision especifica']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora exacta en que se creo la revision']
+
+  indexes {
+    (page_id, version_number) [unique]
+    (page_id, created_at)
+  }
+}
+
+Table page_current_versions {
+  Note: 'Tabla puntero 1:1 que indica cual es la revision activa de cada pagina, eliminando la dependencia circular entre pages y page_versions.'
+
+  page_id uuid [pk, note: 'Pagina a la que corresponde el puntero de version vigente']
+  page_version_id uuid [unique, not null, note: 'Version activa que se muestra en el editor y que consulta el motor RAG']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora del ultimo cambio de version vigente']
+}
+
+Table page_property_values {
+  Note: 'Almacena los valores escalares tipados de las propiedades dinamicas de una pagina. Un CHECK en PostgreSQL garantiza que solo una columna de valor este llena por fila.'
+
+  page_id uuid [not null, note: 'Pagina a la que pertenece el valor de la propiedad']
+  property_id uuid [not null, note: 'Definicion de columna de la coleccion a la que responde este valor']
+  value_text text [note: 'Dato almacenado cuando la propiedad es de tipo text o url']
+  value_number numeric(18,4) [note: 'Dato almacenado cuando la propiedad es de tipo number']
+  value_boolean boolean [note: 'Dato almacenado cuando la propiedad es de tipo boolean']
+  value_date timestamptz [note: 'Dato almacenado cuando la propiedad es de tipo date']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la ultima actualizacion del valor']
+
+  indexes {
+    (page_id, property_id) [pk]
+    (property_id)
+  }
+}
+
+Table page_property_options {
+  Note: 'Asocia una pagina con una o varias opciones seleccionadas de propiedades tipo select, evitando duplicar property_id (se deriva desde option_id).'
+
+  page_id uuid [not null, note: 'Pagina que tiene asignada la opcion']
+  option_id uuid [not null, note: 'Opcion elegida del catalogo property_select_options']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora en que se asigno la opcion a la pagina']
+
+  indexes {
+    (page_id, option_id) [pk]
+    (option_id)
+  }
+}
+
+// ==========================================
+// 4. TAXONOMIA DE ETIQUETAS (TAGS)
+// ==========================================
+
+Table tags {
+  Note: 'Catalogo transversal de etiquetas dentro de un workspace para clasificar y filtrar paginas independientemente de su coleccion.'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico de la etiqueta']
+  workspace_id uuid [not null, note: 'Espacio de trabajo propietario de la etiqueta']
+  name varchar(80) [not null, note: 'Nombre normalizado de la etiqueta (ej. oracle, docker, onboarding, seguridad)']
+  color_hex char(7) [not null, default: '#6366f1', note: 'Color en formato hexadecimal (#RRGGBB) para mostrar el chip de etiqueta en UI']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de creacion de la etiqueta']
+
+  indexes {
+    (workspace_id, name) [unique]
+  }
+}
+
+Table page_tags {
+  Note: 'Tabla puente muchos-a-muchos que asigna etiquetas propias a cada pagina de conocimiento.'
+
+  page_id uuid [not null, note: 'Pagina etiquetada']
+  tag_id uuid [not null, note: 'Etiqueta asignada a la pagina']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora en que se vinculo la etiqueta con la pagina']
+
+  indexes {
+    (page_id, tag_id) [pk]
+    (tag_id)
+  }
+}
+
+// ==========================================
+// 5. CATALOGO IA Y PIPELINE RAG ESCALABLE
+// ==========================================
+
+Table ai_models {
+  Note: 'Registro centralizado de modelos de embeddings y LLMs soportados. Evita repetir nombres de modelos como texto libre y permite migraciones de vectores sin downtime.'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico del modelo de IA']
+  provider varchar(60) [not null, note: 'Proveedor o motor de inferencia (ej. openai, ollama, lmstudio, google, anthropic, vllm)']
+  model_code varchar(120) [not null, note: 'Nombre tecnico exacto enviado a la API del proveedor (ej. bge-m3, text-embedding-3-small)']
+  model_type ai_model_type [not null, note: 'Clasificacion del modelo: embedding para vectorizacion o llm para generacion de texto']
+  vector_dimensions int [note: 'Longitud del vector generado (ej. 768, 1024, 1536); obligatorio para embeddings y NULL para LLMs']
+  max_context_tokens int [not null, note: 'Limite maximo de tokens de entrada admitidos por el modelo']
+  is_active boolean [not null, default: true, note: 'Controla si el modelo esta habilitado para nuevos trabajos de indexacion o sesiones de chat']
+
+  indexes {
+    (provider, model_code) [unique]
+    (model_type, is_active)
+  }
+}
+
+Table indexing_jobs {
+  Note: 'Orquesta el pipeline asincrono de vectorizacion por version de pagina y modelo de embedding, permitiendo coexistencia de multiples espacios vectoriales.'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico del trabajo de indexacion']
+  page_version_id uuid [not null, note: 'Version especifica de la pagina cuyo Markdown sera fragmentado y vectorizado']
+  embedding_model_id uuid [not null, note: 'Modelo de embeddings utilizado para generar los vectores de este trabajo']
+  status indexing_status [not null, default: 'pending', note: 'Estado operativo del proceso en cola (pending, processing, completed, failed)']
+  error_message text [note: 'Detalle tecnico del error en caso de fallo para depuracion y reintentos']
+  started_at timestamptz [note: 'Momento en que el worker inicio el procesamiento']
+  completed_at timestamptz [note: 'Momento en que finalizaron exitosamente la fragmentacion e insercion de vectores']
+  created_at timestamptz [not null, default: `now()`, note: 'Momento en que se encolo el trabajo de indexacion']
+
+  indexes {
+    (page_version_id, embedding_model_id) [unique]
+    (status, created_at)
+  }
+}
+
+Table page_chunks {
+  Note: 'Almacena los fragmentos (chunks) resultantes de dividir el Markdown junto con su representacion vectorial en pgvector para busqueda semantica RAG.'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico del fragmento vectorizado']
+  indexing_job_id uuid [not null, note: 'Trabajo de indexacion origen; de aqui se derivan page_version_id, page_id y embedding_model_id en 3FN']
+  chunk_index int [not null, note: 'Orden correlativo del fragmento dentro del documento original (0, 1, 2...)']
+  heading_path varchar(500) [note: 'Jerarquia de encabezados Markdown donde vive el fragmento (ej. # Instalacion / ## Docker)']
+  content text [not null, note: 'Texto limpio del fragmento que se inyecta como contexto en el prompt del LLM']
+  token_count int [not null, note: 'Cantidad de tokens del fragmento para controlar el presupuesto de ventana de contexto']
+  embedding vector [not null, note: 'Vector numerico pgvector del fragmento; soporta indices HNSW parciales por dimension']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora en que se genero y persistio el vector']
+
+  indexes {
+    (indexing_job_id, chunk_index) [unique]
+  }
+}
+
+// ==========================================
+// 6. CHAT DE CONOCIMIENTO Y TRAZABILIDAD
+// ==========================================
+
+Table chat_sessions {
+  Note: 'Representa un hilo conversacional de consultas sobre la base de conocimiento perteneciente a un miembro de un workspace.'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico de la sesion de chat']
+  workspace_member_id uuid [not null, note: 'Membresia del usuario en el workspace; garantiza aislamiento por tenant y pertenencia valida']
+  title varchar(255) [not null, default: 'Nueva consulta', note: 'Titulo descriptivo del hilo mostrado en el historial lateral del chat']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de inicio de la conversacion']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la ultima actividad o mensaje en la sesion']
+
+  indexes {
+    (workspace_member_id, updated_at)
+  }
+}
+
+Table chat_session_collections {
+  Note: 'Filtro opcional de alcance en 1FN que limita la busqueda RAG de una sesion de chat a colecciones especificas.'
+
+  session_id uuid [not null, note: 'Sesion de chat a la que aplica el filtro']
+  collection_id uuid [not null, note: 'Coleccion incluida dentro del alcance de busqueda de esta sesion']
+
+  indexes {
+    (session_id, collection_id) [pk]
+    (collection_id)
+  }
+}
+
+Table chat_session_tags {
+  Note: 'Filtro opcional de alcance en 1FN que restringe la busqueda RAG de una sesion de chat a paginas con etiquetas especificas.'
+
+  session_id uuid [not null, note: 'Sesion de chat a la que aplica el filtro']
+  tag_id uuid [not null, note: 'Etiqueta incluida dentro del alcance de busqueda de esta sesion']
+
+  indexes {
+    (session_id, tag_id) [pk]
+    (tag_id)
+  }
+}
+
+Table chat_messages {
+  Note: 'Registro cronologico de cada mensaje intercambiado dentro de una sesion de chat, incluyendo metricas de consumo de tokens.'
+
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Identificador unico del mensaje']
+  session_id uuid [not null, note: 'Sesion de chat a la que pertenece el mensaje']
+  role message_role [not null, note: 'Emisor del mensaje (user, assistant o system)']
+  content text [not null, note: 'Contenido textual o en Markdown del mensaje']
+  ai_model_id uuid [note: 'LLM empleado para generar la respuesta; NULL cuando role es user o system']
+  prompt_tokens int [note: 'Cantidad de tokens enviados al modelo (pregunta, historial y chunks recuperados)']
+  completion_tokens int [note: 'Cantidad de tokens generados por el modelo en su respuesta']
+  created_at timestamptz [not null, default: `now()`, note: 'Marca de tiempo exacta de creacion del mensaje para ordenar la conversacion']
+
+  indexes {
+    (session_id, created_at)
+  }
+}
+
+Table chat_message_sources {
+  Note: 'Registra la trazabilidad exacta de los fragmentos recuperados por el motor RAG para sustentar una respuesta del asistente.'
+
+  message_id uuid [not null, note: 'Mensaje del asistente que utilizo estos fragmentos como evidencia']
+  chunk_id uuid [not null, note: 'Fragmento inmutable recuperado; al estar ligado a una page_version conserva la cita exacta sin duplicar page_id']
+  similarity_score numeric(5,4) [not null, note: 'Puntaje de similitud vectorial (ej. similitud coseno entre 0.0000 y 1.0000)']
+  rank_order int [not null, note: 'Posicion de relevancia ocupada por el fragmento dentro del Top-K recuperado (1 = mas relevante)']
+
+  indexes {
+    (message_id, chunk_id) [pk]
+    (message_id, rank_order) [unique]
+    (chunk_id)
+  }
+}
+
+// ==========================================
+// RELACIONES (ORDEN TOPOLOGICO ESTRICTO - CERO CICLOS)
+// ==========================================
+
+// Nivel 1 -> Nivel 0
+Ref: user_local_credentials.user_id - users.id [delete: cascade]
+
+Ref: user_oauth_identities.user_id > users.id [delete: cascade]
+Ref: user_oauth_identities.provider_id > auth_providers.id [delete: restrict]
+
+Ref: workspace_members.workspace_id > workspaces.id [delete: cascade]
+Ref: workspace_members.user_id > users.id [delete: cascade]
+Ref: workspace_members.role_id > roles.id [delete: restrict]
+
+Ref: collections.workspace_id > workspaces.id [delete: cascade]
+Ref: collections.created_by > users.id [delete: restrict]
+
+Ref: tags.workspace_id > workspaces.id [delete: cascade]
+
+// Nivel 2 -> Nivel 0..1
+Ref: user_oauth_tokens.identity_id - user_oauth_identities.id [delete: cascade]
+Ref: oauth_identity_scopes.identity_id > user_oauth_identities.id [delete: cascade]
+
+Ref: collection_properties.collection_id > collections.id [delete: cascade]
+
+Ref: pages.collection_id > collections.id [delete: cascade]
+Ref: pages.created_by > users.id [delete: restrict]
+
+Ref: chat_sessions.workspace_member_id > workspace_members.id [delete: cascade]
+
+// Nivel 3 -> Nivel 0..2
+Ref: property_select_options.property_id > collection_properties.id [delete: cascade]
+
+Ref: page_hierarchy.ancestor_page_id > pages.id [delete: cascade]
+Ref: page_hierarchy.descendant_page_id > pages.id [delete: cascade]
+
+Ref: page_versions.page_id > pages.id [delete: cascade]
+Ref: page_versions.created_by > users.id [delete: restrict]
+
+Ref: page_tags.page_id > pages.id [delete: cascade]
+Ref: page_tags.tag_id > tags.id [delete: cascade]
+
+Ref: page_property_values.page_id > pages.id [delete: cascade]
+Ref: page_property_values.property_id > collection_properties.id [delete: cascade]
+
+Ref: chat_session_collections.session_id > chat_sessions.id [delete: cascade]
+Ref: chat_session_collections.collection_id > collections.id [delete: cascade]
+
+Ref: chat_session_tags.session_id > chat_sessions.id [delete: cascade]
+Ref: chat_session_tags.tag_id > tags.id [delete: cascade]
+
+Ref: chat_messages.session_id > chat_sessions.id [delete: cascade]
+Ref: chat_messages.ai_model_id > ai_models.id [delete: restrict]
+
+// Nivel 4 -> Nivel 0..3
+Ref: page_property_options.page_id > pages.id [delete: cascade]
+Ref: page_property_options.option_id > property_select_options.id [delete: cascade]
+
+Ref: page_current_versions.page_id - pages.id [delete: cascade]
+Ref: page_current_versions.page_version_id - page_versions.id [delete: restrict]
+
+Ref: indexing_jobs.page_version_id > page_versions.id [delete: cascade]
+Ref: indexing_jobs.embedding_model_id > ai_models.id [delete: restrict]
+
+// Nivel 5 -> Nivel 4
+Ref: page_chunks.indexing_job_id > indexing_jobs.id [delete: cascade]
+
+// Nivel 6 -> Nivel 3 & 5
+Ref: chat_message_sources.message_id > chat_messages.id [delete: cascade]
+Ref: chat_message_sources.chunk_id > page_chunks.id [delete: restrict]
+
+// ==========================================
+// GRUPOS VISUALES PARA DBDIAGRAM.IO
+// ==========================================
+
+TableGroup identity_access {
+  users
+  user_local_credentials
+  auth_providers
+  user_oauth_identities
+  user_oauth_tokens
+  oauth_identity_scopes
+  roles
+  workspaces
+  workspace_members
+}
+
+TableGroup notion_schema {
+  collections
+  collection_properties
+  property_select_options
+}
+
+TableGroup pages_versioning {
+  pages
+  page_hierarchy
+  page_versions
+  page_current_versions
+  page_property_values
+  page_property_options
+  tags
+  page_tags
+}
+
+TableGroup rag_engine {
+  ai_models
+  indexing_jobs
+  page_chunks
+}
+
+TableGroup chat_domain {
+  chat_sessions
+  chat_session_collections
+  chat_session_tags
+  chat_messages
+  chat_message_sources
+}

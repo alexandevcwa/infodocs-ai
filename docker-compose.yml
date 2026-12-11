@@ -1,0 +1,30 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: infodocs-postgres
+    restart: unless-stopped
+    environment:
+      # Usuario administrador (superuser de PostgreSQL)
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:-postgres_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-admin_secret_change_me}
+      POSTGRES_DB: ${POSTGRES_DEFAULT_DB:-postgres}
+
+      # Base de datos y usuario de aplicación (usados por el script de inicialización)
+      APP_DB_NAME: ${APP_DB_NAME:-infodocs_db}
+      APP_DB_USER: ${APP_DB_USER:-infodocs_user}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-app_secret_change_me}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER:-postgres_admin} -d ${APP_DB_NAME:-infodocs_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  postgres_data:
+    driver: local
